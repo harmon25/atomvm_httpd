@@ -109,6 +109,37 @@ defmodule TcpServerTest do
       end
     end
 
+    test "releases the connection slot before the client observes EOF" do
+      {server, port} = start_server(%{max_connections: 1})
+      {:ok, socket} = connect(port)
+
+      try do
+        assert_receive {:tcp_init, _socket}, @recv_timeout
+        :ok = :sys.suspend(server)
+
+        try do
+          :ok = :gen_tcp.send(socket, "CLOSE")
+          assert {:ok, "bye"} = :gen_tcp.recv(socket, 3, @recv_timeout)
+          assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 100)
+        after
+          :ok = :sys.resume(server)
+        end
+
+        assert {:error, :closed} = :gen_tcp.recv(socket, 0, @recv_timeout)
+
+        {:ok, next} = connect(port)
+
+        try do
+          :ok = :gen_tcp.send(next, "hello")
+          assert {:ok, "hello"} = :gen_tcp.recv(next, 5, @recv_timeout)
+        after
+          :gen_tcp.close(next)
+        end
+      after
+        :gen_tcp.close(socket)
+      end
+    end
+
     test "handle_close fires on peer close" do
       {_server, port} = start_server()
       {:ok, socket} = connect(port)

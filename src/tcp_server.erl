@@ -227,6 +227,8 @@ init({BindOptions, SocketOptions, Protocol, Args}) ->
     end.
 
 %% @hidden
+handle_call(worker_finished, {Pid, _Tag}, #listener_state{connections = Conns} = State) ->
+    {reply, ok, State#listener_state{connections = maps:remove(Pid, Conns)}};
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
 
@@ -251,8 +253,19 @@ handle_info({accepted, Socket}, State) ->
             try_close(Socket),
             {noreply, State};
         false ->
+            Listener = self(),
             {Pid, Ref} = spawn_monitor(fun() ->
-                worker_init(Socket, Protocol, Args, ChunkSize, SendTimeout, RecvTimeout)
+                try
+                    worker_init(Socket, Protocol, Args, ChunkSize, SendTimeout, RecvTimeout)
+                after
+                    %% The next client can connect as soon as it observes EOF.
+                    %% Release the slot before closing the socket.
+                    try
+                        gen_server:call(Listener, worker_finished)
+                    after
+                        try_close(Socket)
+                    end
+                end
             end),
             ?TRACE("Tracking new connection worker ~p (~p/~p)", [
                 Pid, map_size(Conns) + 1, MaxConns
@@ -348,7 +361,7 @@ worker_init(Socket, Protocol, Args, ChunkSize, SendTimeout, RecvTimeout) ->
             worker_loop(Socket, Protocol, State, ChunkSize, SendTimeout, RecvTimeout);
         {error, _Reason} ->
             ?TRACE("Protocol init refused connection: ~p", [_Reason]),
-            try_close(Socket)
+            ok
     end.
 
 %% @private
@@ -371,17 +384,16 @@ worker_loop(Socket, Protocol, State, ChunkSize, SendTimeout, RecvTimeout) ->
                             );
                         {close, TState} ->
                             Protocol:handle_close(timeout, TState),
-                            try_close(Socket)
+                            ok
                     end;
                 {error, closed} ->
                     ?TRACE("Peer closed connection ~p", [Socket]),
                     Protocol:handle_close(closed, NewState),
-                    %% Release the lwIP fd deterministically; do not rely on GC.
-                    try_close(Socket);
+                            ok;
                 {error, Reason} ->
                     ?TRACE("recv error ~p on ~p", [Reason, Socket]),
                     Protocol:handle_close(Reason, NewState),
-                    try_close(Socket)
+                    ok
             end;
         {send, Response, NewState} ->
             case do_send(Socket, Response, ChunkSize, SendTimeout) of
@@ -389,11 +401,11 @@ worker_loop(Socket, Protocol, State, ChunkSize, SendTimeout, RecvTimeout) ->
                     worker_loop(Socket, Protocol, NewState, ChunkSize, SendTimeout, RecvTimeout);
                 {error, Reason} ->
                     Protocol:handle_close(Reason, NewState),
-                    try_close(Socket)
+                    ok
             end;
         {close, NewState} ->
             Protocol:handle_close(normal, NewState),
-            try_close(Socket)
+            ok
     end.
 
 %% @private
@@ -405,19 +417,19 @@ handle_protocol_result(Result, Socket, Protocol, ChunkSize, SendTimeout, RecvTim
                     worker_loop(Socket, Protocol, NewState, ChunkSize, SendTimeout, RecvTimeout);
                 {error, Reason} ->
                     Protocol:handle_close(Reason, NewState),
-                    try_close(Socket)
+                    ok
             end;
         {send_close, Response} ->
             _ = do_send(Socket, Response, ChunkSize, SendTimeout),
-            try_close(Socket);
+            ok;
         {continue, NewState} ->
             worker_loop(Socket, Protocol, NewState, ChunkSize, SendTimeout, RecvTimeout);
         {close, NewState} ->
             Protocol:handle_close(normal, NewState),
-            try_close(Socket);
+            ok;
         {error, _Reason} ->
             ?TRACE("Protocol handle_data error: ~p", [_Reason]),
-            try_close(Socket)
+            ok
     end.
 
 %% @private
